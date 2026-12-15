@@ -1,74 +1,76 @@
 # asrr-mi100-fan
 
-ASRock Rack X470D4U2-2T 보드(AST2500 BMC, 펌웨어 1.83)에 꽂은 AMD Instinct MI100 두 장의 블로워 팬을, GPU 온도에 맞춰 제어하는 Zig 데몬입니다. 소음을 낮추면서 GPU 온도 변동 폭도 줄이는 것이 목표입니다.
+[English](README.md) | [한국어](README.ko.md)
 
-BMC의 자동 팬 곡선은 CPU와 보드 온도만 보고 GPU 온도를 모릅니다. MI100은 부하가 걸리면 1분 안에 90°C에 닿는데, 자동 모드에서는 팬이 1600RPM에서 움직이지 않았습니다.
+A Zig daemon that drives the blower fans of two AMD Instinct MI100 cards from GPU temperature, on an ASRock Rack X470D4U2-2T (AST2500 BMC, firmware 1.83). The goal is low fan noise and a small temperature swing at the same time.
 
-## 구성
+The BMC's automatic fan curve only sees CPU and board temperatures, not GPU temperatures. An MI100 reaches 90°C within a minute under load, and in automatic mode the fan stayed at 1600 RPM.
 
-- 바이너리 하나(`mi100-fan`, 정적 링크, 외부 의존 없음). `/dev/ipmi0` ioctl로 BMC OEM 명령(NetFn `0x3a`)을 직접 호출하므로 `ipmitool`이 필요 없습니다.
-- 제어 대상은 GPU 블로워가 물린 팬 헤더 하나(기본 FAN4)입니다. 두 카드의 블로워를 Y케이블로 한 PWM 신호에 묶어 둔 구성을 가정합니다.
-- 코드는 `src/main.zig` 한 파일(약 340줄)입니다.
+## Design
 
-## BMC OEM 명령 (펌웨어 1.83에서 확인)
+- One static binary (`mi100-fan`), no runtime dependencies. It talks to the BMC through ioctl on `/dev/ipmi0` (OEM NetFn `0x3a`), so `ipmitool` is not required.
+- It controls a single fan header (FAN4 by default) where both GPU blowers are wired to one PWM signal through a Y cable.
+- The whole program is one file, `src/main.zig` (about 340 lines).
 
-| 명령 | 동작 | 데이터 |
+## BMC OEM commands (verified on firmware 1.83)
+
+| Command | Action | Data |
 |---|---|---|
-| `0x3a 0xd7` | 수동 듀티 읽기 | 16바이트(팬 1~16, % 값) |
-| `0x3a 0xd6` | 수동 듀티 쓰기 | 16바이트, 각 값은 20 이상이어야 함 |
-| `0x3a 0xd9` | 팬 모드 읽기 | 16바이트(0=Default, 1=Manual, 2=Customized) |
-| `0x3a 0xd8` | 팬 모드 쓰기 | 16바이트 |
+| `0x3a 0xd7` | read manual duty | 16 bytes (fans 1-16, percent) |
+| `0x3a 0xd6` | write manual duty | 16 bytes, every value must be 20 or more |
+| `0x3a 0xd9` | read fan mode | 16 bytes (0 = Default, 1 = Manual, 2 = Customized) |
+| `0x3a 0xd8` | write fan mode | 16 bytes |
 
-듀티만 써서는 반영되지 않고, 해당 팬의 모드를 1(Manual)로 바꿔야 적용됩니다. 듀티 바이트에 20 미만(0 포함)이 하나라도 있으면 `Invalid data field`로 거부됩니다. 팬 회전수는 표준 Get Sensor Reading(센서 번호 `0x60`, `0x62`~`0x66`, 값 x 100 RPM)으로 읽습니다.
+Writing a duty alone has no effect. The fan's mode must also be set to 1 (Manual). If any duty byte is below 20 (including 0), the BMC rejects the write with `Invalid data field`. Fan speed is read with the standard Get Sensor Reading command (sensor numbers `0x60` and `0x62` to `0x66`, value x 100 RPM).
 
-## 제어 방식
+## Control
 
-제어 기준값은 두 카드의 접합부 온도와 (HBM 온도 + 6) 중 최댓값입니다. HBM 임계(94°C)가 접합부 임계(100°C)보다 6°C 낮아서 둘의 여유를 맞춘 값입니다.
+The control input is the maximum, over both cards, of the junction temperature and (HBM temperature + 6). HBM is critical at 94°C and the junction at 100°C, so the offset equalizes the margin to each limit.
 
-1. **피드포워드**: 카드 평균 전력(40W에서 190W)에 비례해 듀티를 20%에서 50%로 미리 올립니다. 온도는 전력보다 늦게 오르기 때문에 선행 대응이 됩니다.
-2. **PI 보정**: 기준값이 목표(기본 70°C)에서 벗어난 만큼 가감합니다. 안티와인드업이 들어 있습니다.
-3. **소음 제약**: 듀티는 20~50%로 묶고, 주기(2초)당 오를 때 2%, 내릴 때 1%만 움직입니다.
-4. **클럭 사다리**: 팬 상한으로 못 잡으면 DPM 단계를 `0 1 2`에서 `0 1`로, 다시 `0`으로 내립니다(기본은 85°C에서 첫 단계만 사용, 78°C 아래에서 복귀).
-5. **비상**: 기준값이 97°C 이상이면 상한을 넘어 100%로 올립니다.
-6. **fail-safe**: 종료, 오류, SIGTERM 어느 경로로든 팬을 BMC 자동 모드로 돌리고 클럭을 복구합니다. systemd 유닛의 `ExecStopPost`도 같은 일을 합니다.
+1. **Feedforward**: the duty is raised from 20% to 50% in proportion to the mean card power (40 W to 190 W). Temperature lags power, so this acts ahead of the temperature rise.
+2. **PI correction**: adds or removes duty according to the deviation from the target (70°C by default), with anti-windup.
+3. **Noise constraint**: duty is limited to 20-50%, and per 2 s period it may rise by 2% and fall by 1% at most.
+4. **Clock ladder**: when the fan limit is not enough, the DPM states are reduced from `0 1 2` to `0 1`, then to `0` (by default only the first step is used: down at 85°C, back up below 78°C).
+5. **Emergency**: at 97°C or above the duty goes to 100%, above the normal cap.
+6. **Fail-safe**: on exit, error, or SIGTERM the fans are returned to BMC automatic mode and the clocks are restored. The systemd unit's `ExecStopPost` does the same.
 
-시작할 때 두 카드를 `manual` 성능 모드, 클럭 단계 `0 1 2`(최대 731MHz), 전력 상한 200W로 설정합니다.
+At startup both cards are set to `manual` performance level, clock states `0 1 2` (max 731 MHz) and a 200 W power cap.
 
-## 측정 결과 (두 카드에 같은 fp16 행렬곱 4분, 시작 접합부 50°C)
+## Measurements (same fp16 matmul on both cards for 4 minutes, starting at 50°C junction)
 
-클럭 하향 시점 비교(팬 상한 50%):
+Clock step-down threshold, fan capped at 50%:
 
-| 하향 시점 | 최고 접합부 | 오버슈트 | 후반 접합부 | 평균 전력 |
+| Step-down at | Peak junction | Overshoot | Late junction | Mean power |
 |---|---|---|---|---|
-| 90°C | 91°C | 3.6°C | 87.4°C | 155W |
-| 85°C(기본값) | 86°C | 1.7°C | 84.3°C | 148W |
-| 80°C | 85°C | 2.1°C | 82.9°C | 143W |
+| 90°C | 91°C | 3.6°C | 87.4°C | 155 W |
+| 85°C (default) | 86°C | 1.7°C | 84.3°C | 148 W |
+| 80°C | 85°C | 2.1°C | 82.9°C | 143 W |
 
-팬 듀티와 GPU 온도의 관계(전력 제한을 푼 부하, 카드당 약 290W, 접합부 95°C에 닿는 시간): 100%에서 92초, 80%에서 46초, 60%에서 32초, 40%에서 25초. 한 장에 약 140W를 걸고 FAN4만 100%로 두면 접합부 63°C에서 포화했고, 라디에이터 팬과 케이스 팬만 올렸을 때는 효과가 거의 없었습니다.
+Fan duty versus GPU temperature (power limits removed, about 290 W per card, time to reach 95°C junction): 92 s at 100%, 46 s at 80%, 32 s at 60%, 25 s at 40%. With one card at about 140 W and only FAN4 at 100%, the junction settled at 63°C. Raising only the radiator and case fans had almost no effect.
 
-## 사용
+## Usage
 
 ```sh
-zig build                       # 기본 타깃: x86_64-linux-musl, ReleaseSafe
+zig build                       # default target: x86_64-linux-musl, ReleaseSafe
 sudo install -m 755 zig-out/bin/mi100-fan /usr/local/bin/
 sudo install -m 644 systemd/mi100-fan.service /etc/systemd/system/
 sudo systemctl enable --now mi100-fan
 ```
 
 ```
-mi100-fan status                 # 팬별 모드, 듀티, 회전수
-mi100-fan set <1-6> <20-100>     # 수동 설정 (FAN2는 --force 필요: AIO 펌프일 수 있음)
-mi100-fan auto [1-6]             # BMC 자동 모드로 복귀
+mi100-fan status                 # per-fan mode, duty, RPM
+mi100-fan set <1-6> <20-100>     # manual duty (FAN2 needs --force: it may be an AIO pump)
+mi100-fan auto [1-6]             # return to BMC automatic mode
 mi100-fan run [--t-set C] [--dmax %] [--dmin %] [--clk-down C] [--clk-up C] [--cap W]
 ```
 
-## 주의
+## Warnings
 
-- X470D4U2-2T, BMC 펌웨어 1.83 한 대에서만 확인했습니다. 다른 보드나 펌웨어의 `0x3a` 명령은 의미가 다를 수 있어서, 먼저 `status`로 읽기부터 확인하십시오.
-- 펌프가 물린 헤더를 낮은 듀티로 두면 CPU 수랭이 위험해집니다. 헤더 배선을 확인한 뒤 쓰십시오. `set`은 FAN2를 `--force` 없이 막아 두었지만, 이는 이 보드 배선에 대한 가정입니다.
-- 접합부 임계(100°C)와 HBM 임계(94°C) 값은 amdgpu hwmon이 보고하는 값입니다. 이 프로그램은 어디까지나 소프트웨어 제어이고, 마지막 보호는 GPU 펌웨어의 쓰로틀입니다.
-- 사용에 따른 책임은 사용자에게 있습니다.
+- Tested only on one X470D4U2-2T with BMC firmware 1.83. The `0x3a` commands may mean something else on other boards or firmware, so run `status` (read-only) first.
+- Running a pump header at a low duty can endanger a liquid-cooled CPU. Check your wiring before use. `set` refuses FAN2 without `--force`, but that is an assumption about one specific build.
+- The 100°C junction and 94°C HBM limits are the values reported by amdgpu hwmon. This is software control only; the last line of protection is the GPU firmware throttle.
+- Use at your own risk.
 
-## 라이선스
+## License
 
 MIT

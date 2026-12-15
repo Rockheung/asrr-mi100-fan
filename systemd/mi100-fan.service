@@ -1,0 +1,12 @@
+[Unit]
+Description=MI100 blower (FAN4) duty control via BMC
+After=multi-user.target
+
+[Service]
+ExecStart=/usr/local/bin/mi100-fan run --clk-down 85 --clk-up 78
+ExecStopPost=/usr/local/bin/mi100-fan auto
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
